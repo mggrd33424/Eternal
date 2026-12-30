@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState, useCallback } from 'react'
-import { Pause, Play, RotateCcw, LogOut, Zap } from 'lucide-react'
+import { Pause, Play, RotateCcw, LogOut, Zap, Loader2, AlertTriangle } from 'lucide-react'
 import type {
   ChartData,
   JudgeType,
@@ -9,6 +9,11 @@ import type {
   SongItem,
 } from '../types/game'
 import { audioManager } from '../audio/audioManager'
+import {
+  describeYouTubeEmbedError,
+  loadYouTubeIframeAPI,
+  type YouTubePlayerInstance,
+} from '../audio/youtubeUtils'
 import {
   calculateGrade,
   DIFFICULTY_META,
@@ -60,7 +65,7 @@ interface LiveHudState {
 interface RhythmCanvasProps {
   song: SongItem
   chart: ChartData
-  audioBuffer: AudioBuffer
+  audioBuffer: AudioBuffer | null
   settings: PlayerSettings
   autoPlay: boolean
   onSpeedChange: (newSpeed: number) => void
@@ -81,9 +86,17 @@ export const RhythmCanvas: React.FC<RhythmCanvasProps> = ({
   onFinish,
   onExit,
 }) => {
+  const isYouTube = song.source === 'youtube' && Boolean(song.youtubeId)
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
+  const ytHostRef = useRef<HTMLDivElement | null>(null)
+  const ytPlayerRef = useRef<YouTubePlayerInstance | null>(null)
+
   const [paused, setPaused] = useState(false)
   const pausedRef = useRef(false)
+  const [ytStatus, setYtStatus] = useState<'loading' | 'playing' | 'error'>(
+    isYouTube ? 'loading' : 'playing',
+  )
+  const [ytErrorMsg, setYtErrorMsg] = useState<string | null>(null)
 
   const [hud, setHud] = useState<LiveHudState>({
     score: 0,
@@ -109,11 +122,18 @@ export const RhythmCanvas: React.FC<RhythmCanvasProps> = ({
   const analyserRef = useRef<AnalyserNode | null>(null)
   const freqDataRef = useRef<Uint8Array<ArrayBuffer> | null>(null)
 
+  // Web Audio clock refs
   const audioStartCtxTimeRef = useRef(0)
   const pausedSongTimeRef = useRef(0)
+
+  // YouTube PLL smooth clock refs (eliminates 200ms coarse getCurrentTime stutter)
+  const ytPlayingRef = useRef(false)
+  const ytSmoothTimeRef = useRef(0)
+  const ytLastSampleRef = useRef(-1)
+  const ytEndedRef = useRef(false)
+
   const finishedRef = useRef(false)
   const rafRef = useRef(0)
-  const restartTokenRef = useRef(0)
 
   const lanesCount = chart.mode === '4B' ? 4 : 6
   const laneKeys = chart.mode === '4B' ? settings.keys4B : settings.keys6B
@@ -159,14 +179,30 @@ export const RhythmCanvas: React.FC<RhythmCanvasProps> = ({
     }
   }, [])
 
+  const destroyYouTubePlayer = useCallback(() => {
+    ytPlayingRef.current = false
+    if (ytPlayerRef.current) {
+      try {
+        ytPlayerRef.current.destroy()
+      } catch {
+        // ignore
+      }
+      ytPlayerRef.current = null
+    }
+  }, [])
+
   const getCurrentSongTime = useCallback((): number => {
+    if (isYouTube) {
+      return ytSmoothTimeRef.current - totalOffsetSec
+    }
     if (pausedRef.current) return pausedSongTimeRef.current
     const ctx = audioManager.getContext()
     return ctx.currentTime - audioStartCtxTimeRef.current - totalOffsetSec
-  }, [totalOffsetSec])
+  }, [isYouTube, totalOffsetSec])
 
   const startAudioFrom = useCallback(
     (fromSongTime: number, delaySec: number) => {
+      if (!audioBuffer) return
       stopAudioSource()
       const ctx = audioManager.getContext()
       const src = ctx.createBufferSource()
@@ -202,10 +238,12 @@ export const RhythmCanvas: React.FC<RhythmCanvasProps> = ({
     [audioBuffer, stopAudioSource],
   )
 
-  const initSession = useCallback(() => {
-    restartTokenRef.current += 1
+  const resetRuntimeState = useCallback(() => {
     finishedRef.current = false
     pausedRef.current = false
+    ytEndedRef.current = false
+    ytSmoothTimeRef.current = 0
+    ytLastSampleRef.current = -1
     setPaused(false)
 
     runtimeNotesRef.current = chart.notes.map((n) => ({
@@ -237,10 +275,115 @@ export const RhythmCanvas: React.FC<RhythmCanvasProps> = ({
       speedToast: null,
       speedToastUntil: 0,
     }
+  }, [chart.notes, lanesCount])
 
+  const initSession = useCallback(() => {
+    resetRuntimeState()
     audioManager.stopPreview()
-    startAudioFrom(0, LEAD_IN_SEC)
-  }, [chart.notes, lanesCount, startAudioFrom])
+
+    if (isYouTube) {
+      if (ytPlayerRef.current) {
+        try {
+          ytPlayerRef.current.seekTo(0, true)
+          ytPlayerRef.current.setVolume(Math.round(settingsRef.current.musicVolume * 100))
+          ytPlayerRef.current.playVideo()
+        } catch {
+          // player may still be initializing
+        }
+      }
+    } else {
+      startAudioFrom(0, LEAD_IN_SEC)
+    }
+  }, [isYouTube, resetRuntimeState, startAudioFrom])
+
+  // Mount official YouTube IFrame BGA player when playing a YouTube track
+  useEffect(() => {
+    if (!isYouTube || !song.youtubeId) return
+    let cancelled = false
+    setYtStatus('loading')
+    setYtErrorMsg(null)
+
+    const mountYt = async () => {
+      try {
+        const YT = await loadYouTubeIframeAPI()
+        if (cancelled || !ytHostRef.current) return
+
+        ytHostRef.current.innerHTML = ''
+        const mountEl = document.createElement('div')
+        ytHostRef.current.appendChild(mountEl)
+
+        const originParam =
+          window.location.origin && window.location.origin !== 'null'
+            ? window.location.origin
+            : undefined
+
+        ytPlayerRef.current = new YT.Player(mountEl, {
+          videoId: song.youtubeId!,
+          width: '100%',
+          height: '100%',
+          playerVars: {
+            autoplay: 1,
+            controls: 0,
+            disablekb: 1,
+            fs: 0,
+            iv_load_policy: 3,
+            modestbranding: 1,
+            rel: 0,
+            playsinline: 1,
+            ...(originParam ? { origin: originParam } : {}),
+          },
+          events: {
+            onReady: (e) => {
+              if (cancelled) return
+              e.target.setVolume(Math.round(settingsRef.current.musicVolume * 100))
+              e.target.playVideo()
+            },
+            onStateChange: (e) => {
+              if (cancelled) return
+              if (e.data === YT.PlayerState.PLAYING) {
+                ytPlayingRef.current = true
+                setYtStatus('playing')
+                const cur = e.target.getCurrentTime()
+                if (Math.abs(cur - ytSmoothTimeRef.current) > 0.35) {
+                  ytSmoothTimeRef.current = cur
+                }
+                ytLastSampleRef.current = cur
+              } else if (
+                e.data === YT.PlayerState.PAUSED ||
+                e.data === YT.PlayerState.BUFFERING
+              ) {
+                ytPlayingRef.current = false
+              } else if (e.data === YT.PlayerState.ENDED) {
+                ytPlayingRef.current = false
+                ytEndedRef.current = true
+              }
+            },
+            onError: (e) => {
+              if (cancelled) return
+              ytPlayingRef.current = false
+              setYtStatus('error')
+              setYtErrorMsg(describeYouTubeEmbedError(e.data))
+            },
+          },
+        })
+      } catch (err) {
+        if (!cancelled) {
+          setYtStatus('error')
+          setYtErrorMsg(
+            err instanceof Error
+              ? err.message
+              : 'YouTube BGA 플레이어를 불러오지 못했습니다.',
+          )
+        }
+      }
+    }
+
+    void mountYt()
+    return () => {
+      cancelled = true
+      destroyYouTubePlayer()
+    }
+  }, [destroyYouTubePlayer, isYouTube, song.youtubeId])
 
   const spawnSparks = useCallback(
     (lane: number, color: string, count = 12) => {
@@ -428,13 +571,30 @@ export const RhythmCanvas: React.FC<RhythmCanvasProps> = ({
       pausedSongTimeRef.current = getCurrentSongTime()
       pausedRef.current = true
       setPaused(true)
-      stopAudioSource()
+      if (isYouTube) {
+        ytPlayingRef.current = false
+        try {
+          ytPlayerRef.current?.pauseVideo()
+        } catch {
+          // ignore
+        }
+      } else {
+        stopAudioSource()
+      }
     } else {
       pausedRef.current = false
       setPaused(false)
-      startAudioFrom(Math.max(0, pausedSongTimeRef.current), 0.75)
+      if (isYouTube) {
+        try {
+          ytPlayerRef.current?.playVideo()
+        } catch {
+          // ignore
+        }
+      } else {
+        startAudioFrom(Math.max(0, pausedSongTimeRef.current), 0.75)
+      }
     }
-  }, [getCurrentSongTime, startAudioFrom, stopAudioSource])
+  }, [getCurrentSongTime, isYouTube, startAudioFrom, stopAudioSource])
 
   // Keyboard bindings
   useEffect(() => {
@@ -454,6 +614,7 @@ export const RhythmCanvas: React.FC<RhythmCanvasProps> = ({
         } else if (e.code === 'KeyQ') {
           e.preventDefault()
           stopAudioSource()
+          destroyYouTubePlayer()
           onExit()
         }
         return
@@ -500,6 +661,7 @@ export const RhythmCanvas: React.FC<RhythmCanvasProps> = ({
   }, [
     activateFeverIfReady,
     adjustSpeed,
+    destroyYouTubePlayer,
     handleLanePress,
     handleLaneRelease,
     initSession,
@@ -520,12 +682,18 @@ export const RhythmCanvas: React.FC<RhythmCanvasProps> = ({
       if (finishedRef.current) return
       finishedRef.current = true
       stopAudioSource()
+      destroyYouTubePlayer()
 
       const st = statsRef.current
       const accuracy =
         st.judgedCount > 0 ? Number(((st.weightedSum / st.judgedCount) * 100).toFixed(2)) : 100
       const grade = calculateGrade(accuracy)
-      const isPP = st.judges.BREAK === 0 && st.judges.MAX90 === 0 && st.judges.MAX70 === 0 && st.judges.MAX40 === 0 && st.judgedCount > 0
+      const isPP =
+        st.judges.BREAK === 0 &&
+        st.judges.MAX90 === 0 &&
+        st.judges.MAX70 === 0 &&
+        st.judges.MAX40 === 0 &&
+        st.judgedCount > 0
       const isMC = st.judges.BREAK === 0 && st.judgedCount > 0
       const badge = isPP ? 'PP' : isMC ? 'MC' : grade === 'F' ? 'FAIL' : 'CLEAR'
 
@@ -559,6 +727,24 @@ export const RhythmCanvas: React.FC<RhythmCanvasProps> = ({
       const dt = Math.min(0.05, (now - lastFrameTime) / 1000)
       lastFrameTime = now
 
+      // Advance YouTube PLL smooth clock when playing
+      if (isYouTube && ytPlayingRef.current && !pausedRef.current && !finishedRef.current) {
+        ytSmoothTimeRef.current += dt
+        const ytPlayer = ytPlayerRef.current
+        if (ytPlayer) {
+          const ytT = ytPlayer.getCurrentTime()
+          if (Math.abs(ytT - ytLastSampleRef.current) > 0.001) {
+            ytLastSampleRef.current = ytT
+            const err = ytT - ytSmoothTimeRef.current
+            if (Math.abs(err) > 0.28) {
+              ytSmoothTimeRef.current = ytT
+            } else {
+              ytSmoothTimeRef.current += err * 0.2
+            }
+          }
+        }
+      }
+
       const canvas = canvasRef.current
       if (!canvas) return
       const ctx2d = canvas.getContext('2d')
@@ -577,10 +763,11 @@ export const RhythmCanvas: React.FC<RhythmCanvasProps> = ({
 
       const songTime = getCurrentSongTime()
       const st = statsRef.current
+      const isActivelyRunning =
+        !pausedRef.current && !finishedRef.current && (!isYouTube || ytPlayingRef.current)
 
-      // Update game simulation when not paused
-      if (!pausedRef.current && !finishedRef.current) {
-        // Fever timer countdown
+      // Update game simulation when actively playing
+      if (isActivelyRunning) {
         if (st.feverLevel > 1) {
           st.feverTimer -= dt
           if (st.feverTimer <= 0) {
@@ -594,7 +781,6 @@ export const RhythmCanvas: React.FC<RhythmCanvasProps> = ({
         for (let i = 0; i < notes.length; i++) {
           const n = notes[i]
 
-          // Auto-play mode triggers crisp perfect hits automatically
           if (autoPlay && n.state === 'pending' && songTime >= n.time) {
             if (n.type === 'hold') {
               n.state = 'holding'
@@ -612,13 +798,11 @@ export const RhythmCanvas: React.FC<RhythmCanvasProps> = ({
             applyJudgement('MAX100', n.lane, 0)
           }
 
-          // Miss check for unhit notes past timing window
           if (n.state === 'pending' && (songTime - n.time) * 1000 > JUDGE_WINDOWS_MS.MISS) {
             n.state = 'missed'
             applyJudgement('BREAK', n.lane)
           }
 
-          // Active long-note hold ticks & completion
           if (n.state === 'holding') {
             const endTime = n.time + n.duration
             if (songTime >= endTime) {
@@ -637,10 +821,13 @@ export const RhythmCanvas: React.FC<RhythmCanvasProps> = ({
           }
         }
 
-        // End of track detection
-        if (songTime >= song.duration + 1.1) {
+        if (songTime >= song.duration + 1.0) {
           finishSong()
         }
+      }
+
+      if (isYouTube && ytEndedRef.current && !finishedRef.current) {
+        finishSong()
       }
 
       // Decay lane flashes & update sparks
@@ -663,23 +850,23 @@ export const RhythmCanvas: React.FC<RhythmCanvasProps> = ({
       // ---------------- RENDERING ----------------
       ctx2d.clearRect(0, 0, width, height)
 
-      // Layout metrics
       const laneW = Math.min(92, Math.max(60, (width * 0.42) / lanesCount))
       const highwayW = laneW * lanesCount
       const leftX = (width - highwayW) / 2
       const judgeY = height * 0.84
       const noteHeight = 17
       const pxPerSec = 145 * speedRef.current
+      const beatSec = 60 / Math.max(60, song.bpm)
 
-      // 1. Live Reactive Audio Spectrum flanking the highway
+      // 1. Live Audio Spectrum (real FFT for audio files, beat-synced pulse for YouTube BGA)
+      const bars = 26
+      const maxBarW = Math.max(48, leftX - 40)
+      const barH = Math.max(4, (height * 0.64) / bars)
+      const startY = height * 0.16
+
       if (analyserRef.current && freqDataRef.current) {
         analyserRef.current.getByteFrequencyData(freqDataRef.current)
         const freq = freqDataRef.current
-        const bars = 26
-        const maxBarW = Math.max(48, leftX - 40)
-        const barH = Math.max(4, (height * 0.64) / bars)
-        const startY = height * 0.16
-
         for (let b = 0; b < bars; b++) {
           const val = (freq[b + 1] ?? 0) / 255
           const len = val * maxBarW * 0.85
@@ -689,24 +876,36 @@ export const RhythmCanvas: React.FC<RhythmCanvasProps> = ({
           ctx2d.fillStyle = isGold
             ? `rgba(255, 176, 32, ${alpha})`
             : `rgba(0, 212, 255, ${alpha})`
-
-          // Left mirror spectrum
           ctx2d.fillRect(leftX - 18 - len, y, len, barH - 4)
-          // Right mirror spectrum
+          ctx2d.fillRect(leftX + highwayW + 18, y, len, barH - 4)
+        }
+      } else if (isYouTube && ytPlayingRef.current) {
+        const beatFrac = (((songTime - song.beatOffset) % beatSec) + beatSec) % beatSec / beatSec
+        const pulse = Math.pow(1 - beatFrac, 2.2)
+        for (let b = 0; b < bars; b++) {
+          const wave = 0.25 + 0.75 * Math.abs(Math.sin(b * 0.42 + songTime * 3.4))
+          const val = Math.min(1, 0.16 + pulse * 0.68 * wave)
+          const len = val * maxBarW * 0.68
+          const y = startY + b * barH
+          const alpha = 0.07 + val * 0.26
+          const isGold = st.feverLevel >= 2 && b % 3 === 0
+          ctx2d.fillStyle = isGold
+            ? `rgba(255, 176, 32, ${alpha})`
+            : `rgba(0, 212, 255, ${alpha})`
+          ctx2d.fillRect(leftX - 18 - len, y, len, barH - 4)
           ctx2d.fillRect(leftX + highwayW + 18, y, len, barH - 4)
         }
       }
 
-      // 2. Highway Track Body
+      // 2. Highway Track Body (slightly more translucent on YouTube BGA so MV shines through)
       const feverActive = st.feverLevel >= 2
       const trackGrad = ctx2d.createLinearGradient(0, 0, 0, height)
-      trackGrad.addColorStop(0, 'rgba(9, 13, 20, 0.94)')
-      trackGrad.addColorStop(0.84, 'rgba(13, 18, 28, 0.96)')
-      trackGrad.addColorStop(1, 'rgba(8, 11, 17, 0.98)')
+      trackGrad.addColorStop(0, isYouTube ? 'rgba(9, 13, 20, 0.86)' : 'rgba(9, 13, 20, 0.94)')
+      trackGrad.addColorStop(0.84, isYouTube ? 'rgba(13, 18, 28, 0.9)' : 'rgba(13, 18, 28, 0.96)')
+      trackGrad.addColorStop(1, 'rgba(8, 11, 17, 0.96)')
       ctx2d.fillStyle = trackGrad
       ctx2d.fillRect(leftX, 0, highwayW, height)
 
-      // Fever outer rail glow
       if (feverActive) {
         const railColor = st.feverLevel >= 4 ? 'rgba(255, 176, 32, 0.55)' : 'rgba(0, 216, 255, 0.5)'
         ctx2d.fillStyle = railColor
@@ -718,8 +917,7 @@ export const RhythmCanvas: React.FC<RhythmCanvasProps> = ({
         ctx2d.fillRect(leftX + highwayW, 0, 2, height)
       }
 
-      // Subtle beat measure grid lines synced to song BPM
-      const beatSec = 60 / Math.max(60, song.bpm)
+      // Beat measure lines
       const visibleAheadSec = judgeY / pxPerSec + 0.2
       const firstBeat = Math.floor((songTime - 0.5 - song.beatOffset) / beatSec)
       const lastBeat = Math.ceil((songTime + visibleAheadSec - song.beatOffset) / beatSec)
@@ -733,7 +931,7 @@ export const RhythmCanvas: React.FC<RhythmCanvasProps> = ({
         ctx2d.fillRect(leftX, Math.round(y), highwayW, isMeasure ? 2 : 1)
       }
 
-      // Lane vertical separators & active key beams
+      // Lane separators & active key beams
       for (let l = 0; l < lanesCount; l++) {
         const x = leftX + l * laneW
         if (l > 0) {
@@ -744,7 +942,6 @@ export const RhythmCanvas: React.FC<RhythmCanvasProps> = ({
           ctx2d.fillRect(x, 0, 1, height)
         }
 
-        // Key press beam rising from judge line
         const isPressed = keyDownRef.current[l]
         const flash = laneFlashRef.current[l]
         const intensity = Math.max(isPressed ? 0.85 : 0, flash)
@@ -760,7 +957,7 @@ export const RhythmCanvas: React.FC<RhythmCanvasProps> = ({
         }
       }
 
-      // 3. Judgement Line & Receptor Deck
+      // 3. Judgement Line
       const judgeGrad = ctx2d.createLinearGradient(leftX, 0, leftX + highwayW, 0)
       judgeGrad.addColorStop(0, 'rgba(56, 232, 255, 0.85)')
       judgeGrad.addColorStop(0.5, feverActive ? 'rgba(255, 193, 69, 0.98)' : 'rgba(255, 255, 255, 0.95)')
@@ -768,7 +965,7 @@ export const RhythmCanvas: React.FC<RhythmCanvasProps> = ({
       ctx2d.fillStyle = judgeGrad
       ctx2d.fillRect(leftX, judgeY - 3, highwayW, 6)
 
-      // 4. Render Notes (Long Notes first, then Tap Caps for clean overlap)
+      // 4. Notes
       const notes = runtimeNotesRef.current
       for (let i = 0; i < notes.length; i++) {
         const n = notes[i]
@@ -786,7 +983,6 @@ export const RhythmCanvas: React.FC<RhythmCanvasProps> = ({
 
         ctx2d.globalAlpha = n.state === 'missed' ? 0.3 : 1
 
-        // Hold body beam
         if (n.type === 'hold') {
           const topY = Math.max(-20, tailY)
           const botY = Math.min(height + 20, headY)
@@ -800,19 +996,16 @@ export const RhythmCanvas: React.FC<RhythmCanvasProps> = ({
             ctx2d.globalAlpha = n.state === 'missed' ? 0.2 : n.state === 'holding' ? 0.86 : 0.62
             ctx2d.fillRect(x + 5, topY, w - 10, bodyH)
 
-            // Crisp side rails on hold note
             ctx2d.fillStyle = theme.fillTop
             ctx2d.fillRect(x + 5, topY, 2.5, bodyH)
             ctx2d.fillRect(x + w - 7.5, topY, 2.5, bodyH)
 
-            // Tail cap
             ctx2d.globalAlpha = n.state === 'missed' ? 0.25 : 0.92
             ctx2d.fillStyle = theme.fillTop
             ctx2d.fillRect(x + 4, topY - 4, w - 8, 6)
           }
         }
 
-        // Note Head (beveled arcade bar)
         if (headY >= -noteHeight && headY <= height + noteHeight) {
           ctx2d.globalAlpha = n.state === 'missed' ? 0.32 : 1
           const noteGrad = ctx2d.createLinearGradient(0, headY - noteHeight, 0, headY)
@@ -823,7 +1016,6 @@ export const RhythmCanvas: React.FC<RhythmCanvasProps> = ({
           ctx2d.roundRect(x, headY - noteHeight / 2, w, noteHeight, 4)
           ctx2d.fill()
 
-          // Top specular highlight
           ctx2d.fillStyle = 'rgba(255, 255, 255, 0.72)'
           ctx2d.fillRect(x + 3, headY - noteHeight / 2 + 1.5, w - 6, 3)
         }
@@ -831,7 +1023,7 @@ export const RhythmCanvas: React.FC<RhythmCanvasProps> = ({
         ctx2d.globalAlpha = 1
       }
 
-      // 5. Key Receptor Pads below Judge Line
+      // 5. Key Receptor Pads
       for (let l = 0; l < lanesCount; l++) {
         const x = leftX + l * laneW
         const isPressed = keyDownRef.current[l]
@@ -842,11 +1034,9 @@ export const RhythmCanvas: React.FC<RhythmCanvasProps> = ({
         ctx2d.fillStyle = isPressed ? theme.beam : 'rgba(255, 255, 255, 0.03)'
         ctx2d.fillRect(x + 2, padTop, laneW - 4, padH)
 
-        // Keycap highlight bar
         ctx2d.fillStyle = isPressed ? theme.fillTop : 'rgba(255, 255, 255, 0.14)'
         ctx2d.fillRect(x + 6, padTop + 4, laneW - 12, isPressed ? 6 : 3)
 
-        // Keybind label
         ctx2d.font = '700 15px "JetBrains Mono", monospace'
         ctx2d.textAlign = 'center'
         ctx2d.textBaseline = 'middle'
@@ -865,7 +1055,7 @@ export const RhythmCanvas: React.FC<RhythmCanvasProps> = ({
       }
       ctx2d.globalAlpha = 1
 
-      // 7. Timing Error Bar (early/late visual guide under judge line)
+      // 7. Timing Error Bar
       const barW = Math.min(220, highwayW * 0.65)
       const barX = leftX + (highwayW - barW) / 2
       const barY = judgeY + 68
@@ -889,7 +1079,7 @@ export const RhythmCanvas: React.FC<RhythmCanvasProps> = ({
         ctx2d.globalAlpha = 1
       }
 
-      // 8. Center Highway Combo & Judgement Display
+      // 8. Center Combo & Judgement
       const centerX = leftX + highwayW / 2
 
       if (st.combo >= 2) {
@@ -941,8 +1131,8 @@ export const RhythmCanvas: React.FC<RhythmCanvasProps> = ({
         }
       }
 
-      // Ready countdown during lead-in
-      if (songTime < 0 && !pausedRef.current) {
+      // Ready countdown for Web Audio tracks
+      if (!isYouTube && songTime < 0 && !pausedRef.current) {
         ctx2d.save()
         ctx2d.textAlign = 'center'
         ctx2d.font = '700 14px "Chakra Petch", sans-serif'
@@ -956,7 +1146,6 @@ export const RhythmCanvas: React.FC<RhythmCanvasProps> = ({
 
       ctx2d.restore()
 
-      // Throttled React HUD state sync (~20Hz)
       if (now - lastHudSync > 50) {
         lastHudSync = now
         const acc =
@@ -989,8 +1178,10 @@ export const RhythmCanvas: React.FC<RhythmCanvasProps> = ({
     chart.difficulty,
     chart.mode,
     chart.noteCount,
+    destroyYouTubePlayer,
     getCurrentSongTime,
     initSession,
+    isYouTube,
     laneThemes,
     lanesCount,
     onFinish,
@@ -1006,16 +1197,25 @@ export const RhythmCanvas: React.FC<RhythmCanvasProps> = ({
 
   return (
     <div className="play-screen" id="rhythm-play-screen">
-      {/* Blurred Album Art / Dynamic Stage Background */}
+      {/* Live Official YouTube Music Video BGA OR Blurred Cover Art */}
+      {isYouTube ? (
+        <div className="play-yt-bga-wrap">
+          <div ref={ytHostRef} className="play-yt-bga" />
+        </div>
+      ) : (
+        <div
+          className="play-bg"
+          style={{
+            backgroundImage: song.coverUrl
+              ? `url(${song.coverUrl})`
+              : `radial-gradient(circle at 50% 35%, hsl(${song.accentHue}, 58%, 24%), #080b10 72%)`,
+          }}
+        />
+      )}
       <div
-        className="play-bg"
-        style={{
-          backgroundImage: song.coverUrl
-            ? `url(${song.coverUrl})`
-            : `radial-gradient(circle at 50% 35%, hsl(${song.accentHue}, 58%, 24%), #080b10 72%)`,
-        }}
+        className="play-bg-dim"
+        style={{ opacity: isYouTube ? Math.max(0.35, settings.bgaDim - 0.15) : settings.bgaDim }}
       />
-      <div className="play-bg-dim" style={{ opacity: settings.bgaDim }} />
 
       {/* Top Slim Progress Bar */}
       <div className="play-progress-track">
@@ -1036,6 +1236,7 @@ export const RhythmCanvas: React.FC<RhythmCanvasProps> = ({
             <span className="badge-diff" style={{ color: diffMeta.color }}>
               {diffMeta.label} ★{chart.level}
             </span>
+            {isYouTube && <span className="badge-yt">YT BGA</span>}
             {autoPlay && <span className="badge-auto">AUTO</span>}
           </div>
           <div className="play-song-title">{song.title}</div>
@@ -1049,9 +1250,7 @@ export const RhythmCanvas: React.FC<RhythmCanvasProps> = ({
             <span className="play-fever-title">
               <Zap size={14} /> FEVER
             </span>
-            <span
-              className={`play-fever-mult ${hud.feverLevel >= 2 ? 'active' : ''}`}
-            >
+            <span className={`play-fever-mult ${hud.feverLevel >= 2 ? 'active' : ''}`}>
               x{hud.feverLevel}
             </span>
           </div>
@@ -1127,6 +1326,44 @@ export const RhythmCanvas: React.FC<RhythmCanvasProps> = ({
         </button>
       </aside>
 
+      {/* YouTube Loading / Autoplay Fallback Banner */}
+      {isYouTube && ytStatus === 'loading' && !paused && (
+        <div className="yt-loading-pill">
+          <Loader2 size={16} className="spin" color="var(--accent-cyan)" />
+          <span>YOUTUBE BGA 연결 중...</span>
+          <button
+            type="button"
+            className="btn-ghost-icon active"
+            onClick={() => ytPlayerRef.current?.playVideo()}
+          >
+            <Play size={13} /> 수동 재생
+          </button>
+        </div>
+      )}
+
+      {/* YouTube Embed Error Overlay */}
+      {isYouTube && ytStatus === 'error' && (
+        <div className="modal-backdrop">
+          <div className="pause-card">
+            <AlertTriangle size={34} color="var(--accent-crimson)" style={{ marginBottom: 8 }} />
+            <h2>YouTube 재생 불가</h2>
+            <p className="pause-meta" style={{ lineHeight: 1.55 }}>
+              {ytErrorMsg}
+            </p>
+            <button
+              type="button"
+              className="btn-primary"
+              onClick={() => {
+                destroyYouTubePlayer()
+                onExit()
+              }}
+            >
+              <LogOut size={16} /> 곡 선택으로 돌아가기
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Speed Adjustment Toast */}
       {hud.speedToast && <div className="speed-toast">{hud.speedToast}</div>}
 
@@ -1162,6 +1399,7 @@ export const RhythmCanvas: React.FC<RhythmCanvasProps> = ({
                 id="btn-exit-play"
                 onClick={() => {
                   stopAudioSource()
+                  destroyYouTubePlayer()
                   onExit()
                 }}
               >

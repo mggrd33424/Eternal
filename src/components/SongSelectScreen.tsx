@@ -11,6 +11,7 @@ import {
   Upload,
   Maximize2,
   Bot,
+  Video,
 } from 'lucide-react'
 import {
   chartKey,
@@ -43,6 +44,7 @@ interface SongSelectScreenProps {
   onAdjustSpeed: (delta: number) => void
   onAdjustSongOffset: (songId: string, deltaMs: number) => void
   onOpenSettings: () => void
+  onOpenYouTubeImport: () => void
   onImportFiles: (files: FileList | File[]) => void
   onPickDesktopFiles: () => void
   onDeleteCustomSong: (song: SongItem) => void
@@ -71,6 +73,7 @@ export const SongSelectScreen: React.FC<SongSelectScreenProps> = ({
   onAdjustSpeed,
   onAdjustSongOffset,
   onOpenSettings,
+  onOpenYouTubeImport,
   onImportFiles,
   onPickDesktopFiles,
   onDeleteCustomSong,
@@ -85,7 +88,7 @@ export const SongSelectScreen: React.FC<SongSelectScreenProps> = ({
   const filteredSongs = useMemo(() => {
     const q = query.trim().toLowerCase()
     return songs.filter((s) => {
-      if (filter === 'custom' && s.source !== 'custom') return false
+      if (filter === 'custom' && s.source === 'builtin') return false
       if (filter === 'builtin' && s.source !== 'builtin') return false
       if (!q) return true
       return (
@@ -260,12 +263,22 @@ export const SongSelectScreen: React.FC<SongSelectScreenProps> = ({
         <div className="top-actions">
           <button
             type="button"
+            className="btn-import-yt"
+            id="btn-open-yt-import"
+            onClick={onOpenYouTubeImport}
+            disabled={isImporting}
+          >
+            <Video size={16} /> 유튜브 URL 추가
+          </button>
+
+          <button
+            type="button"
             className="btn-import-song"
             id="btn-import-song"
             onClick={handleImportClick}
             disabled={isImporting}
           >
-            <Plus size={16} /> 내 노래 추가 (MP3 / WAV / FLAC)
+            <Plus size={16} /> 음원 파일 추가
           </button>
 
           <button
@@ -331,8 +344,19 @@ export const SongSelectScreen: React.FC<SongSelectScreenProps> = ({
                     </span>
                   </div>
                 )}
-                <span className="jacket-badge-tag">
-                  {selectedSong.source === 'custom' ? 'CUSTOM AUDIO' : 'ORIGINAL'}
+                <span
+                  className="jacket-badge-tag"
+                  style={
+                    selectedSong.source === 'youtube'
+                      ? { color: '#ff6b81', borderColor: 'rgba(255, 59, 92, 0.4)' }
+                      : undefined
+                  }
+                >
+                  {selectedSong.source === 'youtube'
+                    ? 'YOUTUBE BGA'
+                    : selectedSong.source === 'custom'
+                      ? 'CUSTOM AUDIO'
+                      : 'ORIGINAL'}
                 </span>
               </div>
 
@@ -340,7 +364,7 @@ export const SongSelectScreen: React.FC<SongSelectScreenProps> = ({
                 <div>
                   <div className="showcase-meta-top">
                     <span className="genre-label">{selectedSong.genre}</span>
-                    {selectedSong.source === 'custom' && (
+                    {selectedSong.source !== 'builtin' && (
                       <button
                         type="button"
                         className="btn-ghost-icon"
@@ -568,7 +592,7 @@ export const SongSelectScreen: React.FC<SongSelectScreenProps> = ({
                   className={`filter-tab ${filter === 'custom' ? 'active' : ''}`}
                   onClick={() => setFilter('custom')}
                 >
-                  MY SONGS ({songs.filter((s) => s.source === 'custom').length})
+                  MY SONGS ({songs.filter((s) => s.source !== 'builtin').length})
                 </button>
                 <button
                   type="button"

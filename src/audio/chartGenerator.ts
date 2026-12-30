@@ -4,6 +4,7 @@ import {
   type Difficulty,
   type KeyMode,
   type Note,
+  type PatternStyle,
   type SongAnalysis,
   chartKey,
 } from '../types/game'
@@ -696,3 +697,248 @@ export function buildAllChartSummaries(
   }
   return summaries
 }
+
+function createSeededRng(seedStr: string): () => number {
+  let h = 2166136261 >>> 0
+  for (let i = 0; i < seedStr.length; i++) {
+    h ^= seedStr.charCodeAt(i)
+    h = Math.imul(h, 16777619)
+  }
+  let state = h >>> 0
+  return () => {
+    state = (Math.imul(state, 1664525) + 1013904223) >>> 0
+    return state / 0xffffffff
+  }
+}
+
+export interface BeatGridChartParams {
+  seed: string
+  bpm: number
+  beatOffset: number
+  duration: number
+  mode: KeyMode
+  difficulty: Difficulty
+  patternStyle?: PatternStyle
+}
+
+/**
+ * Generates a musical, phrase-structured DJMAX-style 4B/6B chart synchronized to a BPM grid.
+ * Used for official YouTube IFrame BGA tracks where raw audio PCM is unavailable due to CORS/DRM.
+ */
+export function generateBeatGridChart(params: BeatGridChartParams): ChartData {
+  const {
+    seed,
+    bpm,
+    beatOffset,
+    duration,
+    mode,
+    difficulty,
+    patternStyle = 'balanced',
+  } = params
+
+  const lanes = mode === '4B' ? 4 : 6
+  const half = lanes / 2
+  const rng = createSeededRng(`${seed}_${mode}_${difficulty}_${patternStyle}`)
+  const beatSec = 60 / Math.max(60, Math.min(240, bpm))
+  const stepSec = beatSec / 4 // 16th-note resolution (16 steps per 4/4 bar)
+
+  const startCutoff = Math.max(2.0, beatOffset)
+  const endCutoff = Math.max(startCutoff + 8, duration - 1.5)
+
+  // Musical section energy curve cycling through Intro -> Verse -> Pre-Chorus -> Chorus -> Bridge -> Final Chorus
+  const sectionCurve = [0.42, 0.65, 0.78, 1.0, 0.62, 0.85, 1.05, 0.55]
+
+  // Curated rhythmic templates (16th-note steps inside a 4/4 bar)
+  const templatesNM = [
+    [0, 4, 8, 12],
+    [0, 4, 8, 10, 12],
+    [0, 2, 4, 8, 12],
+    [0, 4, 6, 8, 12, 14],
+  ]
+  const templatesHD = [
+    [0, 2, 4, 6, 8, 10, 12, 14],
+    [0, 2, 4, 7, 8, 10, 12, 14],
+    [0, 3, 4, 6, 8, 11, 12, 14],
+    [0, 2, 4, 6, 8, 9, 10, 12, 14],
+  ]
+  const templatesMX = [
+    [0, 2, 4, 6, 7, 8, 10, 12, 13, 14],
+    [0, 1, 2, 4, 6, 8, 9, 10, 12, 14, 15],
+    [0, 2, 3, 4, 6, 8, 10, 11, 12, 14, 15],
+    [0, 2, 4, 5, 6, 8, 10, 12, 13, 14, 15],
+  ]
+  const templatesSC = [
+    [0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 14, 15],
+    [0, 1, 2, 4, 5, 6, 7, 8, 10, 11, 12, 13, 14, 15],
+    [0, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14, 15],
+    [0, 1, 2, 3, 4, 5, 6, 8, 9, 10, 12, 13, 14, 15],
+  ]
+
+  const baseTemplates =
+    difficulty === 'NM'
+      ? templatesNM
+      : difficulty === 'HD'
+        ? templatesHD
+        : difficulty === 'MX'
+          ? templatesMX
+          : templatesSC
+
+  const styleDensityBoost =
+    patternStyle === 'intense' ? 1.15 : patternStyle === 'melodic' ? 0.96 : 1.0
+  const stairBias = patternStyle === 'melodic' ? 0.65 : patternStyle === 'balanced' ? 0.42 : 0.3
+  const chordChanceBase =
+    difficulty === 'NM'
+      ? 0.03
+      : difficulty === 'HD'
+        ? 0.14
+        : difficulty === 'MX'
+          ? 0.24
+          : 0.34
+  const holdChanceBase =
+    patternStyle === 'melodic' ? 0.22 : patternStyle === 'intense' ? 0.12 : 0.16
+
+  const notes: Note[] = []
+  let noteId = 1
+  const laneBusyUntil = new Float64Array(lanes).fill(-10)
+  let cursorLane = Math.floor(lanes / 2)
+  let stairDir = 1
+  let barIdx = 0
+
+  for (let barStart = startCutoff; barStart < endCutoff; barStart += beatSec * 4) {
+    const sectionIdx = Math.floor(barIdx / 4) % sectionCurve.length
+    const energy = sectionCurve[sectionIdx] * styleDensityBoost
+    const template = baseTemplates[Math.floor(rng() * baseTemplates.length)]
+    const barPatternMode =
+      rng() < stairBias ? 'stair' : rng() < 0.55 ? 'alternate' : 'trill'
+    if (rng() < 0.45) stairDir = -stairDir
+
+    for (let sIdx = 0; sIdx < template.length; sIdx++) {
+      const step = template[sIdx]
+      const time = barStart + step * stepSec
+      if (time >= endCutoff) break
+
+      // Thin out off-beat steps during calmer intro/verse sections for natural dynamic contrast
+      const isDownbeat = step % 4 === 0
+      const isEighth = step % 2 === 0
+      if (!isDownbeat && energy < 0.72 && rng() > energy * (isEighth ? 1.15 : 0.65)) {
+        continue
+      }
+
+      const available: number[] = []
+      for (let l = 0; l < lanes; l++) {
+        if (time >= laneBusyUntil[l] + 0.085) {
+          available.push(l)
+        }
+      }
+      if (available.length === 0) continue
+
+      // Pick primary lane based on bar phrase style
+      let targetLane: number
+      if (barPatternMode === 'stair') {
+        targetLane = cursorLane + stairDir
+        if (targetLane < 0 || targetLane >= lanes) {
+          stairDir = -stairDir
+          targetLane = Math.max(0, Math.min(lanes - 1, cursorLane + stairDir))
+        }
+      } else if (barPatternMode === 'trill') {
+        const partner =
+          cursorLane < half
+            ? Math.min(lanes - 1, cursorLane + half)
+            : Math.max(0, cursorLane - half)
+        targetLane = partner
+      } else {
+        const preferRight = cursorLane < half
+        const offset = Math.floor(rng() * half)
+        targetLane = preferRight ? half + offset : offset
+      }
+
+      // Avoid awkward jacks on NM/HD
+      const avoidSame = difficulty === 'NM' || difficulty === 'HD'
+      available.sort((a, b) => {
+        const pA = avoidSame && a === cursorLane ? 10 : 0
+        const pB = avoidSame && b === cursorLane ? 10 : 0
+        return Math.abs(a - targetLane) + pA - (Math.abs(b - targetLane) + pB)
+      })
+      const primary = available[0]
+      const chosen = [primary]
+
+      // Chords on strong beats / chorus drops
+      const chordProb =
+        chordChanceBase * (isDownbeat ? 1.55 : 0.6) * (energy > 0.85 ? 1.35 : 0.85)
+      if (available.length >= 2 && rng() < chordProb) {
+        const mirror = lanes - 1 - primary
+        const others = available.filter((l) => l !== primary)
+        others.sort((a, b) => Math.abs(a - mirror) - Math.abs(b - mirror))
+        chosen.push(others[0])
+        if (
+          mode === '6B' &&
+          difficulty === 'SC' &&
+          isDownbeat &&
+          energy >= 1.0 &&
+          others.length >= 2 &&
+          rng() < 0.3
+        ) {
+          chosen.push(others[1])
+        }
+      }
+
+      chosen.sort((a, b) => a - b)
+
+      // Long note on bar downbeats or phrase endings
+      let holdDur = 0
+      const activeHolds = laneBusyUntil.filter((until) => until > time + 0.05).length
+      const maxHolds = mode === '6B' ? 2 : 1
+      if (
+        chosen.length === 1 &&
+        activeHolds < maxHolds &&
+        (step === 0 || step === 8 || step === 12) &&
+        rng() < holdChanceBase
+      ) {
+        const beatsHold = rng() < 0.55 ? 1 : 1.5
+        const candidateDur = beatSec * beatsHold
+        if (time + candidateDur < endCutoff - 0.15) {
+          holdDur = Number(candidateDur.toFixed(4))
+        }
+      }
+
+      for (let c = 0; c < chosen.length; c++) {
+        const lane = chosen[c]
+        const dur = c === 0 ? holdDur : 0
+        notes.push({
+          id: noteId++,
+          lane,
+          time: Number(time.toFixed(4)),
+          duration: dur,
+          type: dur > 0 ? 'hold' : 'tap',
+        })
+        laneBusyUntil[lane] = time + dur
+      }
+
+      cursorLane = primary
+    }
+
+    barIdx += 1
+  }
+
+  notes.sort((a, b) => a.time - b.time || a.lane - b.lane)
+  return computeChartMetrics(notes, mode, difficulty, duration)
+}
+
+export function buildBeatGridSummaries(params: {
+  seed: string
+  bpm: number
+  beatOffset: number
+  duration: number
+  patternStyle?: PatternStyle
+}): Record<string, ChartSummary> {
+  const summaries: Record<string, ChartSummary> = {}
+  for (const mode of ALL_MODES) {
+    for (const difficulty of ALL_DIFFS) {
+      const full = generateBeatGridChart({ ...params, mode, difficulty })
+      const { notes: _notes, ...summary } = full
+      summaries[chartKey(mode, difficulty)] = summary
+    }
+  }
+  return summaries
+}
+

@@ -1,9 +1,28 @@
-import { app, BrowserWindow, dialog, ipcMain } from 'electron'
+import { app, BrowserWindow, dialog, ipcMain, session } from 'electron'
 import * as fs from 'fs'
 import * as path from 'path'
 import * as crypto from 'crypto'
 
 const isDev = !app.isPackaged
+
+function configureYoutubeEmbedHeaders(): void {
+  session.defaultSession.webRequest.onBeforeSendHeaders(
+    {
+      urls: [
+        'https://www.youtube.com/*',
+        'https://www.youtube-nocookie.com/*',
+        'https://*.googlevideo.com/*',
+      ],
+    },
+    (details, callback) => {
+      const headers = { ...details.requestHeaders }
+      if (!headers.Referer || headers.Referer.startsWith('file://')) {
+        headers.Referer = 'https://eternal-rhythm.local/'
+      }
+      callback({ requestHeaders: headers })
+    },
+  )
+}
 
 function getSongsDir(): string {
   const dir = path.join(app.getPath('userData'), 'songs')
@@ -158,6 +177,7 @@ function registerIpcHandlers(): void {
 }
 
 app.whenReady().then(() => {
+  configureYoutubeEmbedHeaders()
   registerIpcHandlers()
   createWindow()
 

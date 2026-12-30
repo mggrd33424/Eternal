@@ -47,6 +47,8 @@ export interface SongAnalysis {
   centroid: number[]
 }
 
+export type PatternStyle = 'balanced' | 'melodic' | 'intense'
+
 export interface SongItem {
   id: string
   title: string
@@ -55,9 +57,13 @@ export interface SongItem {
   bpm: number
   beatOffset: number
   duration: number
-  source: 'builtin' | 'custom'
+  source: 'builtin' | 'custom' | 'youtube'
   /** Electron userData filename or IndexedDB key for custom audio */
   storedFileName?: string
+  /** YouTube 11-char video ID when source === 'youtube' */
+  youtubeId?: string
+  /** Beat-grid pattern vibe for YouTube tracks */
+  patternStyle?: PatternStyle
   coverUrl?: string
   accentHue: number
   waveform: number[]

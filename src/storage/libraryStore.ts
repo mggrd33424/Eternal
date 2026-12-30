@@ -1,5 +1,6 @@
 import {
   DEFAULT_SETTINGS,
+  type PatternStyle,
   type PersistedStore,
   type PlayerSettings,
   type ScoreRecord,
@@ -7,7 +8,10 @@ import {
 } from '../types/game'
 import { BUILTIN_TRACK_SPECS } from '../audio/demoSynth'
 import { audioManager } from '../audio/audioManager'
-import { buildAllChartSummaries } from '../audio/chartGenerator'
+import {
+  buildAllChartSummaries,
+  buildBeatGridSummaries,
+} from '../audio/chartGenerator'
 import { parseFilenameMeta, parseId3Metadata } from '../audio/id3Parser'
 
 const LOCAL_STORAGE_KEY = 'eternal_rhythm_store_v1'
@@ -261,6 +265,53 @@ export async function loadSongAudioBuffer(song: SongItem): Promise<AudioBuffer> 
   const decoded = await audioManager.decodeArrayBuffer(arrayBuffer)
   audioManager.setCachedBuffer(song.id, decoded)
   return decoded
+}
+
+export function createYouTubeSongItem(params: {
+  youtubeId: string
+  title: string
+  artist: string
+  bpm: number
+  beatOffset: number
+  duration: number
+  coverUrl: string
+  patternStyle: PatternStyle
+}): SongItem {
+  const safeBpm = Math.max(60, Math.min(240, Math.round(params.bpm)))
+  const safeDuration = Math.max(30, Math.min(600, Math.round(params.duration)))
+  const safeOffset = Math.max(0, Number(params.beatOffset.toFixed(3)))
+  const id = `yt-${params.youtubeId}-${Date.now().toString(36)}`
+
+  const summaries = buildBeatGridSummaries({
+    seed: params.youtubeId,
+    bpm: safeBpm,
+    beatOffset: safeOffset,
+    duration: safeDuration,
+    patternStyle: params.patternStyle,
+  })
+
+  // Synthetic waveform placeholder for visual consistency
+  const waveform = Array.from({ length: 64 }, (_, i) =>
+    Number((0.35 + 0.55 * Math.abs(Math.sin(i * 0.45 + safeBpm))).toFixed(3)),
+  )
+
+  return {
+    id,
+    title: params.title.trim() || `YouTube Track (${params.youtubeId})`,
+    artist: params.artist.trim() || 'YouTube',
+    genre: 'YouTube BGA',
+    bpm: safeBpm,
+    beatOffset: safeOffset,
+    duration: safeDuration,
+    source: 'youtube',
+    youtubeId: params.youtubeId,
+    patternStyle: params.patternStyle,
+    coverUrl: params.coverUrl,
+    accentHue: hashStringToHue(params.title + params.youtubeId),
+    waveform,
+    addedAt: Date.now(),
+    summaries,
+  }
 }
 
 export async function removeCustomSongAudio(song: SongItem): Promise<void> {

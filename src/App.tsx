@@ -21,11 +21,15 @@ import {
   savePersistedStore,
 } from './storage/libraryStore'
 import { audioManager } from './audio/audioManager'
-import { generateChartFromAnalysis } from './audio/chartGenerator'
+import {
+  generateBeatGridChart,
+  generateChartFromAnalysis,
+} from './audio/chartGenerator'
 import { SongSelectScreen } from './components/SongSelectScreen'
 import { RhythmCanvas } from './game/RhythmCanvas'
 import { ResultScreen } from './components/ResultScreen'
 import { SettingsModal } from './components/SettingsModal'
+import { YouTubeImportModal } from './components/YouTubeImportModal'
 
 type ScreenView = 'select' | 'play' | 'result'
 
@@ -42,6 +46,7 @@ export function App() {
   const [autoPlay, setAutoPlay] = useState(false)
   const [previewMuted, setPreviewMuted] = useState(false)
   const [settingsOpen, setSettingsOpen] = useState(false)
+  const [ytModalOpen, setYtModalOpen] = useState(false)
 
   const [statusMessage, setStatusMessage] = useState<string | null>(
     'ETERNAL 사운드 엔진 초기화 중...',
@@ -52,7 +57,7 @@ export function App() {
   const [activeSession, setActiveSession] = useState<{
     song: SongItem
     chart: ChartData
-    audioBuffer: AudioBuffer
+    audioBuffer: AudioBuffer | null
     sessionKey: number
   } | null>(null)
   const [lastResult, setLastResult] = useState<PlayResult | null>(null)
@@ -107,14 +112,17 @@ export function App() {
     [customSongs, records, settings],
   )
 
-  // Song preview audio on Song Select (plays once user has interacted with AudioContext)
+  // Song preview audio on Song Select (plays for builtin & local custom audio files)
   useEffect(() => {
-    if (screen !== 'select' || previewMuted || settingsOpen) {
+    if (screen !== 'select' || previewMuted || settingsOpen || ytModalOpen) {
       audioManager.stopPreview()
       return
     }
     const song = allSongs.find((s) => s.id === selectedSongId)
-    if (!song) return
+    if (!song || song.source === 'youtube') {
+      audioManager.stopPreview()
+      return
+    }
 
     let active = true
     const playPrev = async () => {
@@ -131,7 +139,15 @@ export function App() {
     return () => {
       active = false
     }
-  }, [allSongs, previewMuted, screen, selectedSongId, settings.musicVolume, settingsOpen])
+  }, [
+    allSongs,
+    previewMuted,
+    screen,
+    selectedSongId,
+    settings.musicVolume,
+    settingsOpen,
+    ytModalOpen,
+  ])
 
   const showTempError = useCallback((msg: string) => {
     setErrorToast(msg)
@@ -191,7 +207,6 @@ export function App() {
         setCustomSongs(nextList)
         persistState({ customSongs: nextList })
       } else {
-        // Adjust global offset when builtin track is selected
         setSettings((prev) => {
           const next = {
             ...prev,
@@ -207,8 +222,10 @@ export function App() {
 
   const handleImportFiles = useCallback(
     async (files: FileList | File[]) => {
-      const fileArr = Array.from(files).filter((f) =>
-        /\.(mp3|wav|ogg|flac|m4a|aac|webm)$/i.test(f.name) || f.type.startsWith('audio/'),
+      const fileArr = Array.from(files).filter(
+        (f) =>
+          /\.(mp3|wav|ogg|flac|m4a|aac|webm)$/i.test(f.name) ||
+          f.type.startsWith('audio/'),
       )
       if (fileArr.length === 0) {
         showTempError('지원되는 오디오 파일(MP3, WAV, OGG, FLAC, M4A)을 선택해주세요.')
@@ -226,7 +243,9 @@ export function App() {
           added.push(song)
         } catch (err) {
           console.error('Import failed:', f.name, err)
-          showTempError(`"${f.name}" 디코딩에 실패했습니다. 다른 오디오 포맷을 시도해보세요.`)
+          showTempError(
+            `"${f.name}" 디코딩에 실패했습니다. 다른 오디오 포맷을 시도해보세요.`,
+          )
         }
       }
 
@@ -259,6 +278,16 @@ export function App() {
     }
   }, [customSongs, persistState, showTempError])
 
+  const handleAddYouTubeSong = useCallback(
+    (song: SongItem) => {
+      const nextCustom = [song, ...customSongs]
+      setCustomSongs(nextCustom)
+      setSelectedSongId(song.id)
+      persistState({ customSongs: nextCustom })
+    },
+    [customSongs, persistState],
+  )
+
   const handleDeleteCustomSong = useCallback(
     async (song: SongItem) => {
       audioManager.stopPreview()
@@ -278,11 +307,30 @@ export function App() {
       const song = overrideSong ?? allSongs.find((s) => s.id === selectedSongId)
       if (!song) return
 
-      // Ensure AudioContext is unlocked on user gesture
       audioManager.getContext()
       audioManager.stopPreview()
-      setStatusMessage(`채보 준비 중: ${song.title} (${mode} ${difficulty})`)
 
+      if (song.source === 'youtube' && song.youtubeId) {
+        const chart = generateBeatGridChart({
+          seed: song.youtubeId,
+          bpm: song.bpm,
+          beatOffset: song.beatOffset,
+          duration: song.duration,
+          mode,
+          difficulty,
+          patternStyle: song.patternStyle ?? 'balanced',
+        })
+        setActiveSession({
+          song,
+          chart,
+          audioBuffer: null,
+          sessionKey: Date.now(),
+        })
+        setScreen('play')
+        return
+      }
+
+      setStatusMessage(`채보 준비 중: ${song.title} (${mode} ${difficulty})`)
       try {
         const audioBuffer = await loadSongAudioBuffer(song)
         const analysis = audioManager.ensureAnalysis(song.id, audioBuffer)
@@ -343,7 +391,7 @@ export function App() {
     <>
       <SongSelectScreen
         isActive={screen === 'select'}
-        keyboardEnabled={screen === 'select' && !settingsOpen}
+        keyboardEnabled={screen === 'select' && !settingsOpen && !ytModalOpen}
         songs={allSongs}
         selectedSongId={selectedSongId}
         mode={mode}
@@ -361,6 +409,7 @@ export function App() {
         onAdjustSpeed={handleAdjustSpeed}
         onAdjustSongOffset={handleAdjustSongOffset}
         onOpenSettings={() => setSettingsOpen(true)}
+        onOpenYouTubeImport={() => setYtModalOpen(true)}
         onImportFiles={handleImportFiles}
         onPickDesktopFiles={handlePickDesktopFiles}
         onDeleteCustomSong={handleDeleteCustomSong}
@@ -398,6 +447,13 @@ export function App() {
           settings={settings}
           onChange={handleUpdateSettings}
           onClose={() => setSettingsOpen(false)}
+        />
+      )}
+
+      {ytModalOpen && (
+        <YouTubeImportModal
+          onAddSong={handleAddYouTubeSong}
+          onClose={() => setYtModalOpen(false)}
         />
       )}
 
